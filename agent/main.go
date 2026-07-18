@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -39,7 +40,20 @@ func main() {
 	}
 	log.Printf("[%s] каталог загружен: пользователей %d", *agentID, len(catalog))
 
-	nc, err := nats.Connect(natsURL, nats.Name(*agentID))
+	// Агент может стартовать раньше брокера (docker-compose, локальный запуск),
+	// поэтому подключение переживает недоступность NATS и восстанавливается само.
+	nc, err := nats.Connect(natsURL,
+		nats.Name(*agentID),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			log.Printf("[%s] соединение с NATS потеряно: %v", *agentID, err)
+		}),
+		nats.ReconnectHandler(func(c *nats.Conn) {
+			log.Printf("[%s] переподключение к NATS: %s", *agentID, c.ConnectedUrl())
+		}),
+	)
 	if err != nil {
 		log.Fatalf("[%s] подключение к NATS %s: %v", *agentID, natsURL, err)
 	}
