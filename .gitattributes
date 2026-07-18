@@ -1,0 +1,7 @@
+# Normalise line endings: LF in the repo for all text, tools convert on checkout.
+* text=auto eol=lf
+
+# Binary artefacts (should never be committed, but be explicit).
+*.exe binary
+*.dll binary
+*.so binary
