@@ -116,16 +116,17 @@ func FindSimilar(catalog Catalog, userID string, topN int) ([]SimilarUser, error
 	return neighbours, nil
 }
 
-// HandleTask разбирает задачу, выполняет её и возвращает готовый JSON-ответ.
+// HandleTask разбирает задачу, выполняет её и возвращает готовый JSON-ответ
+// вместе с признаком успеха (нужен для метрик и логирования).
 // Отделена от сети, поэтому тестируется без запущенного NATS.
-func HandleTask(catalog Catalog, agentID string, data []byte) []byte {
+func HandleTask(catalog Catalog, agentID string, data []byte) ([]byte, bool) {
 	var task Task
 	if err := json.Unmarshal(data, &task); err != nil {
 		return mustMarshal(Result{
 			Agent:   agentID,
 			Success: false,
 			Error:   "invalid task json: " + err.Error(),
-		})
+		}), false
 	}
 
 	neighbours, err := FindSimilar(catalog, task.Payload.UserID, task.Payload.TopN)
@@ -135,7 +136,7 @@ func HandleTask(catalog Catalog, agentID string, data []byte) []byte {
 			Agent:   agentID,
 			Success: false,
 			Error:   err.Error(),
-		})
+		}), false
 	}
 
 	return mustMarshal(Result{
@@ -143,7 +144,7 @@ func HandleTask(catalog Catalog, agentID string, data []byte) []byte {
 		Agent:   agentID,
 		Success: true,
 		Output:  neighbours,
-	})
+	}), true
 }
 
 // mustMarshal сериализует ответ. Структура Result заведомо сериализуема,

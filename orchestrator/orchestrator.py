@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
+from pathlib import Path
 from typing import Any
 
 import nats
@@ -19,6 +21,42 @@ from nats.errors import TimeoutError as NatsTimeoutError
 SUBJECT_SIMILAR_FIND = "agents.similar.find"
 DEFAULT_NATS_URL = "nats://127.0.0.1:4222"
 DEFAULT_TIMEOUT = 5.0
+LOGGER_NAME = "orchestrator"
+
+
+def setup_logging(
+    log_file: str | Path | None = None,
+    level: int = logging.INFO,
+    name: str = LOGGER_NAME,
+) -> logging.Logger:
+    """Настроить логгер: уровни INFO/ERROR, вывод в консоль и (опционально) в файл."""
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    # Старые обработчики нужно именно закрыть, а не просто отцепить: иначе
+    # открытый файл лога утекает и «схлопывается» при сборке мусора.
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(console)
+
+    if log_file is not None:
+        path = Path(log_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(path, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+
+    # Не дублируем записи в корневой логгер.
+    logger.propagate = False
+    return logger
 
 
 class AgentError(RuntimeError):
@@ -40,10 +78,24 @@ class Orchestrator:
         self,
         servers: str = DEFAULT_NATS_URL,
         timeout: float = DEFAULT_TIMEOUT,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.servers = servers
         self.timeout = timeout
+        self.logger = logger or logging.getLogger(LOGGER_NAME)
         self._nc: NatsClient | None = None
+        # Метрики: сколько задач отправлено, сколько удалось, сколько нет.
+        self.tasks_sent = 0
+        self.tasks_succeeded = 0
+        self.tasks_failed = 0
+
+    def stats(self) -> dict[str, int]:
+        """Снимок счётчиков обработанных задач."""
+        return {
+            "sent": self.tasks_sent,
+            "succeeded": self.tasks_succeeded,
+            "failed": self.tasks_failed,
+        }
 
     # --- жизненный цикл соединения ---------------------------------------
 
@@ -91,22 +143,43 @@ class Orchestrator:
         task = self.build_task(task_type, payload)
         deadline = self.timeout if timeout is None else timeout
 
+        self.tasks_sent += 1
+        self.logger.info(
+            "задача отправлена: id=%s type=%s subject=%s", task["id"], task_type, subject
+        )
+
         try:
             message = await self._nc.request(
                 subject, json.dumps(task).encode(), timeout=deadline
             )
         except NoRespondersError as exc:
+            self.tasks_failed += 1
+            self.logger.error("нет агентов на теме %s (задача %s)", subject, task["id"])
             raise AgentUnavailableError(
                 f"нет агентов, подписанных на {subject}"
             ) from exc
         except (NatsTimeoutError, asyncio.TimeoutError) as exc:
+            self.tasks_failed += 1
+            self.logger.error(
+                "таймаут %.1f с по задаче %s (тема %s)", deadline, task["id"], subject
+            )
             raise AgentTimeoutError(
                 f"задача {task['id']} не выполнена за {deadline} с"
             ) from exc
 
         result: dict[str, Any] = json.loads(message.data)
         if not result.get("success", False):
+            self.tasks_failed += 1
+            self.logger.error(
+                "агент %s вернул ошибку по задаче %s: %s",
+                result.get("agent", "?"), task["id"], result.get("error"),
+            )
             raise AgentError(result.get("error", "агент не сообщил причину"))
+
+        self.tasks_succeeded += 1
+        self.logger.info(
+            "задача %s выполнена агентом %s", task["id"], result.get("agent", "?")
+        )
         return result
 
     # --- прикладной метод предметной области ------------------------------

@@ -27,7 +27,16 @@ const (
 func main() {
 	agentID := flag.String("id", defaultAgentID(), "идентификатор экземпляра агента")
 	catalogPath := flag.String("catalog", "catalog.json", "путь к JSON-каталогу оценок")
+	logPath := flag.String("log", "", "файл для логов (по умолчанию только консоль)")
 	flag.Parse()
+
+	logger, closer, err := setupLogger(*agentID, *logPath)
+	if err != nil {
+		log.Fatalf("не удалось открыть файл логов %s: %v", *logPath, err)
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
 
 	natsURL := os.Getenv("NATS_URL")
 	if natsURL == "" {
@@ -36,9 +45,10 @@ func main() {
 
 	catalog, err := loadCatalog(*catalogPath)
 	if err != nil {
-		log.Fatalf("[%s] не удалось загрузить каталог: %v", *agentID, err)
+		logger.Error("не удалось загрузить каталог", "path", *catalogPath, "error", err)
+		os.Exit(1)
 	}
-	log.Printf("[%s] каталог загружен: пользователей %d", *agentID, len(catalog))
+	logger.Info("каталог загружен", "users", len(catalog), "path", *catalogPath)
 
 	// Агент может стартовать раньше брокера (docker-compose, локальный запуск),
 	// поэтому подключение переживает недоступность NATS и восстанавливается само.
@@ -48,34 +58,61 @@ func main() {
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			log.Printf("[%s] соединение с NATS потеряно: %v", *agentID, err)
+			logger.Error("соединение с NATS потеряно", "error", err)
 		}),
 		nats.ReconnectHandler(func(c *nats.Conn) {
-			log.Printf("[%s] переподключение к NATS: %s", *agentID, c.ConnectedUrl())
+			logger.Info("переподключение к NATS", "url", c.ConnectedUrl())
 		}),
 	)
 	if err != nil {
-		log.Fatalf("[%s] подключение к NATS %s: %v", *agentID, natsURL, err)
+		logger.Error("подключение к NATS не удалось", "url", natsURL, "error", err)
+		os.Exit(1)
 	}
 	defer nc.Close()
 
+	metrics := &Metrics{}
+
 	sub, err := nc.QueueSubscribe(SubjectSimilarFind, QueueGroup, func(msg *nats.Msg) {
-		response := HandleTask(catalog, *agentID, msg.Data)
+		started := time.Now()
+		response, ok := HandleTask(catalog, *agentID, msg.Data)
+
+		if ok {
+			metrics.RecordSuccess()
+		} else {
+			metrics.RecordFailure()
+		}
+		processed, failed := metrics.Snapshot()
+
+		if ok {
+			logger.Info("задача обработана",
+				"duration_ms", time.Since(started).Milliseconds(),
+				"processed_total", processed)
+		} else {
+			logger.Error("задача завершилась ошибкой",
+				"duration_ms", time.Since(started).Milliseconds(),
+				"processed_total", processed,
+				"failed_total", failed,
+				"response", string(response))
+		}
+
 		if err := msg.Respond(response); err != nil {
-			log.Printf("[%s] не удалось отправить ответ: %v", *agentID, err)
+			logger.Error("не удалось отправить ответ", "error", err)
 		}
 	})
 	if err != nil {
-		log.Fatalf("[%s] подписка на %s: %v", *agentID, SubjectSimilarFind, err)
+		logger.Error("подписка не удалась", "subject", SubjectSimilarFind, "error", err)
+		os.Exit(1)
 	}
-	log.Printf("[%s] слушает %s (очередь %s) на %s", *agentID, SubjectSimilarFind, QueueGroup, natsURL)
+	logger.Info("агент запущен",
+		"subject", SubjectSimilarFind, "queue", QueueGroup, "nats", natsURL)
 
 	waitForShutdown()
 
 	if err := sub.Drain(); err != nil {
-		log.Printf("[%s] drain подписки: %v", *agentID, err)
+		logger.Error("drain подписки", "error", err)
 	}
-	log.Printf("[%s] остановлен", *agentID)
+	processed, failed := metrics.Snapshot()
+	logger.Info("агент остановлен", "processed_total", processed, "failed_total", failed)
 }
 
 // waitForShutdown блокируется до SIGINT/SIGTERM.
