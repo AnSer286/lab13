@@ -1,0 +1,34 @@
+# ЛР 13, задание 4: брокер NATS и агенты в одной сети.
+# Агенты входят в общую queue group, поэтому задачи распределяются между
+# экземплярами (задание 7 — масштабирование через `--scale agent=3`).
+services:
+  nats:
+    image: nats:2.10-alpine
+    # -m 8222 включает HTTP-эндпоинт мониторинга (/healthz, /varz).
+    command: ["-m", "8222"]
+    ports:
+      - "${NATS_PORT:-4222}:4222"
+      - "${NATS_MONITOR_PORT:-8222}:8222"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - masnet
+
+  agent:
+    build: ./agent
+    image: lab13/similar-agent
+    environment:
+      - NATS_URL=nats://nats:4222
+    # Агент стартует только после того, как брокер начал отвечать.
+    depends_on:
+      nats:
+        condition: service_healthy
+    networks:
+      - masnet
+
+networks:
+  masnet:
+    driver: bridge
