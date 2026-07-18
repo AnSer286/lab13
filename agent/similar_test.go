@@ -159,7 +159,10 @@ func TestHandleTask(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := HandleTask(testCatalog, "agent-test", []byte(tt.body))
+			raw, ok := HandleTask(testCatalog, "agent-test", []byte(tt.body))
+			if ok != tt.wantSuccess {
+				t.Fatalf("HandleTask ok = %v, want %v", ok, tt.wantSuccess)
+			}
 
 			var result Result
 			if err := json.Unmarshal(raw, &result); err != nil {
