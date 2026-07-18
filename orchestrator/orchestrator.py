@@ -22,6 +22,10 @@ SUBJECT_SIMILAR_FIND = "agents.similar.find"
 DEFAULT_NATS_URL = "nats://127.0.0.1:4222"
 DEFAULT_TIMEOUT = 5.0
 LOGGER_NAME = "orchestrator"
+# Не более трёх попыток отправки одной задачи (задание 6).
+MAX_ATTEMPTS = 3
+# Пауза перед повтором растёт линейно, чтобы не долбить упавшего агента.
+RETRY_BACKOFF = 0.2
 
 
 def setup_logging(
@@ -88,6 +92,7 @@ class Orchestrator:
         self.tasks_sent = 0
         self.tasks_succeeded = 0
         self.tasks_failed = 0
+        self.tasks_retried = 0
 
     def stats(self) -> dict[str, int]:
         """Снимок счётчиков обработанных задач."""
@@ -95,6 +100,7 @@ class Orchestrator:
             "sent": self.tasks_sent,
             "succeeded": self.tasks_succeeded,
             "failed": self.tasks_failed,
+            "retried": self.tasks_retried,
         }
 
     # --- жизненный цикл соединения ---------------------------------------
@@ -182,6 +188,47 @@ class Orchestrator:
         )
         return result
 
+    async def send_task_with_retry(
+        self,
+        subject: str,
+        task_type: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        max_attempts: int = MAX_ATTEMPTS,
+    ) -> dict[str, Any]:
+        """Отправить задачу, повторяя попытку при сбое агента.
+
+        Повторяются только временные сбои — таймаут и отсутствие подписчиков.
+        Ошибку обработки (AgentError) агент вернул осознанно: повтор её не
+        исправит, поэтому она пробрасывается сразу.
+
+        Число попыток ограничено сверху MAX_ATTEMPTS.
+        """
+        attempts = min(max(1, max_attempts), MAX_ATTEMPTS)
+        last_error: AgentError | None = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self.send_task(subject, task_type, payload, timeout=timeout)
+            except (AgentTimeoutError, AgentUnavailableError) as exc:
+                last_error = exc
+                if attempt < attempts:
+                    self.tasks_retried += 1
+                    self.logger.info(
+                        "повтор попытки %d из %d по теме %s: %s",
+                        attempt + 1, attempts, subject, exc,
+                    )
+                    await asyncio.sleep(RETRY_BACKOFF * attempt)
+
+        self.logger.error(
+            "задача не выполнена за %d попыток по теме %s", attempts, subject
+        )
+        if last_error is None:
+            # Недостижимо: цикл либо возвращает результат, либо запоминает ошибку.
+            # Проверяем явно, а не через assert: с ключом -O ассерты вырезаются.
+            raise AgentError("задача не выполнена по неизвестной причине")
+        raise last_error
+
     # --- прикладной метод предметной области ------------------------------
 
     async def find_similar_users(
@@ -189,13 +236,15 @@ class Orchestrator:
         user_id: str,
         top_n: int = 3,
         timeout: float | None = None,
+        max_attempts: int = MAX_ATTEMPTS,
     ) -> list[dict[str, Any]]:
         """Найти похожих пользователей через агента similar-users."""
-        result = await self.send_task(
+        result = await self.send_task_with_retry(
             SUBJECT_SIMILAR_FIND,
             "similar_users",
             {"user_id": user_id, "top_n": top_n},
             timeout=timeout,
+            max_attempts=max_attempts,
         )
         return result.get("output", [])
 
