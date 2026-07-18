@@ -57,7 +57,11 @@ def test_debug_is_filtered_by_default(tmp_path):
 
 def test_counters_start_at_zero():
     orchestrator = Orchestrator()
-    assert orchestrator.stats() == {"sent": 0, "succeeded": 0, "failed": 0}
+    stats = orchestrator.stats()
+    # Проверяем значения, а не точный состав словаря: новые счётчики не должны
+    # ломать этот тест.
+    assert set(stats) >= {"sent", "succeeded", "failed"}
+    assert all(value == 0 for value in stats.values())
 
 
 @pytest.mark.asyncio
@@ -74,7 +78,7 @@ async def test_counters_track_success_and_failure(nats_url, start_agents, tmp_pa
 
         stats = orchestrator.stats()
 
-    assert stats == {"sent": 3, "succeeded": 2, "failed": 1}
+    assert (stats["sent"], stats["succeeded"], stats["failed"]) == (3, 2, 1)
 
     for handler in logger.handlers:
         handler.flush()
@@ -89,10 +93,11 @@ async def test_unavailable_agent_is_counted_as_failure(nats_url, tmp_path):
     logger = setup_logging(log_file=tmp_path / "run.log", name="unavailable-test")
     async with Orchestrator(servers=nats_url, timeout=2.0, logger=logger) as orchestrator:
         with pytest.raises(AgentError):
-            await orchestrator.find_similar_users("u1")
+            # Одна попытка: тест про подсчёт сбоя, а не про повторы (задание 6).
+            await orchestrator.find_similar_users("u1", max_attempts=1)
         stats = orchestrator.stats()
 
-    assert stats == {"sent": 1, "succeeded": 0, "failed": 1}
+    assert (stats["sent"], stats["succeeded"], stats["failed"]) == (1, 0, 1)
 
     for handler in logger.handlers:
         handler.flush()
